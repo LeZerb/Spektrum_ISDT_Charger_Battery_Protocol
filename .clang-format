@@ -1,0 +1,31 @@
+BasedOnStyle: WebKit
+
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+BreakBeforeBraces: Allman
+
+# Force more wrapping. If you want "always vertical", lower this further (e.g. 60).
+ColumnLimit: 120
+
+# Braced initializer lists + wrapping behavior
+Cpp11BracedListStyle: false
+SpacesInContainerLiterals: true
+AlignAfterOpenBracket: AlwaysBreak   # or BlockIndent if you want closing } on its own line
+
+# Once wrapping happens, don't pack multiple items per line
+BinPackArguments: false
+BinPackParameters: false
+AllowAllArgumentsOnNextLine: false
+AllowAllParametersOfDeclarationOnNextLine: false
+
+# Strong alignment preferences
+AlignOperands: Align
+AlignTrailingComments: true
+AlignConsecutiveAssignments: Consecutive
+AlignConsecutiveDeclarations: Consecutive
+AlignConsecutiveMacros: Consecutive
+
+# Avoid collapsing things back into one-liners
+AllowShortBlocksOnASingleLine: Never
+AllowShortFunctionsOnASingleLine: None

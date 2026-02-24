@@ -14,7 +14,7 @@
 
 // #define PRINT_RAW_DATA
 
-enum State
+enum class State : uint8_t
 { //
     Idle      = 0,
     Receiving = 1
@@ -42,7 +42,7 @@ enum State
 // 0x41 -> 0x00
 
 // the following messages are mostly single byte requests and some well understood commands
-enum ReqTypes
+enum class ReqTypes : uint8_t
 {
     ReqType00                = 0x00, // seems to be a keepalive / not actually sent
     ReqType02_GetSetAddress  = 0x02, // 1 byte address, 10 bytes battery ID
@@ -59,7 +59,7 @@ enum ReqTypes
     ReqTypeFC_Reboot         = 0xFC, // 2 byte request (possibly enters bootloader)
 };
 
-#define RespType(reqType) (reqType + 1)
+#define RespType(reqType) (static_cast<uint8_t>(reqType) + 1)
 
 __PACKED_STRUCT MsgHeader
 {
@@ -86,8 +86,8 @@ struct MsgBase
 
 template <typename PayloadType> __PACKED_STRUCT Message : public MsgBase
 {
-    Message(const uint8_t msgType, PayloadType* const initPayload = nullptr)
-        : msgType(msgType)
+    Message(const ReqTypes msgType, PayloadType* const initPayload = nullptr)
+        : msgType(static_cast<uint8_t>(msgType))
     {
         if (initPayload != nullptr)
         {
@@ -95,7 +95,7 @@ template <typename PayloadType> __PACKED_STRUCT Message : public MsgBase
         }
     }
 
-    Message(const uint8_t msgType, const PayloadType initPayload)
+    Message(const ReqTypes msgType, const PayloadType initPayload)
         : msgType(msgType)
         , payload(initPayload)
     {
@@ -117,8 +117,8 @@ template <typename PayloadType> __PACKED_STRUCT Message : public MsgBase
 
 template <> __PACKED_STRUCT Message<void> : public MsgBase
 {
-    Message(const uint8_t initReqType)
-        : msgType(initReqType)
+    Message(const ReqTypes msgType)
+        : msgType(static_cast<uint8_t>(msgType))
     {
     }
 
@@ -203,6 +203,11 @@ __PACKED_STRUCT PayloadSmartConfig
         {
             return true;
         }
+    }
+
+    void Invalidate()
+    {
+        dischargeTimeout_h = 0;
     }
 
     void SetChargingCurrent(uint32_t current_mA)
@@ -305,7 +310,6 @@ __PACKED_STRUCT PayloadSmartConfig
         return dischargeTimeout_h;
     }
 
-private:
     // charging current is fixed at 1400 since I only have 1400 mAh batteries
     static constexpr uint32_t MIN_CHARGING_CURRENT = 1400;
     static constexpr uint32_t MAX_CHARGING_CURRENT = 1400;
@@ -320,6 +324,7 @@ private:
     static constexpr uint8_t MAX_DISCHARGE_TIMEOUT      = 240;
     static constexpr uint8_t DISCHARGE_TIMEOUT_DISABLED = 0xFF;
 
+private:
     uint8_t chargingCurrent_mA_01_Lsb;
     uint8_t chargingCurrent_mA_02;
     uint8_t chargingCurrent_mA_03_Msb;
@@ -349,11 +354,23 @@ private:
 
 #define TX_INTERVAL 250
 
-#define RX_TIMEOUT 7500
+#define RX_TIMEOUT 3500
+
+#define BUTTON_DEBOUNCE_MS 100
+
+// Only if you press the button inside this timeframe the counter is incremented. Otherwise (on the first press) the
+// current counter is only displayed and not modified (but it is still applied to the battery if necessary)
+#define BUTTON_TIMEOUT_MS 1000
+
+#define BLINK_SPEED_MS 250
+
+#define COMMIT_CONFIG_AFTER_MS 3000
+
+#define ROUND_UP(x, n) ((((x) + (n) - 1) / (n)) * (n))
 
 extern UART_HandleTypeDef huart1;
 
-static State _state = Idle;
+static State _state = State::Idle;
 
 static uint16_t _numRx = 0xFFFFu;
 static uint8_t  _rxBuf[SZ_MSG_MAX];
@@ -367,37 +384,64 @@ static uint8_t _msgCounter = 42;
 static uint32_t _lastTxTime = 0;
 static uint32_t _lastRxTime = 0;
 
-static bool _updateSmartConfig = false;
-
-static Message<PayloadGetSetAddress> _msgGetSetAddress(ReqType02_GetSetAddress);
-static Message<PayloadSmartConfig>   _msgSmartConfig(ReqType46_SetSmartConfig);
+static Message<PayloadGetSetAddress> _msgGetSetAddress(ReqTypes::ReqType02_GetSetAddress);
+static Message<PayloadSmartConfig>   _msgSmartConfig(ReqTypes::ReqType46_SetSmartConfig);
 // static Message<void>                 _msgZero(ReqType00);
 // static Message<uint8_t>              _msgReboot(ReqTypeFC_Reboot, 0xCA); // second byte is the magic value 0xCA
 
 static MsgBase* _cyclicMessages[] = {
     &_msgGetSetAddress,
-    new Message<void>(ReqType20),
-    new Message<void>(ReqType22),
-    new Message<void>(ReqType24),
-    new Message<void>(ReqType40),
-    new Message<void>(ReqType42_GetSmartInfo),
-    new Message<PayloadGetVoltage>(ReqType44_GetVoltage),
-    new Message<void>(ReqType4A),
-    new Message<void>(ReqType84),
-    new Message<void>(ReqType88),
+    // new Message<void>(ReqTypes::ReqType20), // battery just responds with 05 00 for 20, 22 and 24
+    // new Message<void>(ReqTypes::ReqType22),
+    // new Message<void>(ReqTypes::ReqType24),
+    new Message<void>(ReqTypes::ReqType40),
+    new Message<void>(ReqTypes::ReqType42_GetSmartInfo),
+    new Message<PayloadGetVoltage>(ReqTypes::ReqType44_GetVoltage),
+    new Message<void>(ReqTypes::ReqType4A),
+    new Message<void>(ReqTypes::ReqType84),
+    new Message<void>(ReqTypes::ReqType88),
     // &_msgZero,
     // &_msgReboot
 };
 
 #define NUM_CYCLIC_MESSAGES (sizeof(_cyclicMessages) / sizeof(_cyclicMessages[0]))
 
+enum class ConfigState : uint8_t
+{
+    Idle = 0,
+    BlinkingPending,
+    BlinkingOn,
+    BlinkingOff,
+    BlinkingDone,
+    ConfigPending,
+    ConfigWriting
+};
+
 static uint8_t _currentMessage = 0;
+
+static uint32_t _lastRelease        = 0;
+static uint32_t _lastReleaseHandled = 0;
+
+static uint8_t _autostoreTime_h = 0;
+static uint8_t _blinkedTimes    = 0;
+
+// initially wait for the configuration to be read out from the battery
+static ConfigState _configState = ConfigState::ConfigWriting;
+static uint32_t    _configTicks = 0;
+
+void HAL_GPIO_EXTI_Rising_Callback(uint16_t GPIO_Pin)
+{
+    if (BUTTON_1_Pin == GPIO_Pin)
+    {
+        _lastRelease = HAL_GetTick();
+    }
+}
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart)
 {
     if (huart->ErrorCode & HAL_UART_ERROR_RTO)
     {
-        if (Receiving == _state)
+        if (State::Receiving == _state)
         {
             if (huart->RxXferCount < sizeof(_rxBuf))
             {
@@ -412,7 +456,23 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart)
     }
 }
 
-uint8_t* EscapeChar(uint8_t ch, uint8_t* dest)
+static void SetLed(const bool on)
+{
+    HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void SetConfigState(const ConfigState configState, const uint32_t now = HAL_GetTick())
+{
+    if (_configState != configState)
+    {
+        _configTicks = now;
+
+        printf("_configState = %u\n", configState);
+        _configState = configState;
+    }
+}
+
+static uint8_t* EscapeChar(uint8_t ch, uint8_t* dest)
 {
     if (0xAA == ch)
     {
@@ -426,7 +486,7 @@ uint8_t* EscapeChar(uint8_t ch, uint8_t* dest)
     return dest;
 }
 
-uint16_t DeEscapeMsg(uint8_t* const msg, const uint16_t len)
+static uint16_t DeEscapeMsg(uint8_t* const msg, const uint16_t len)
 {
     uint16_t w = 1;
 
@@ -453,7 +513,7 @@ uint16_t DeEscapeMsg(uint8_t* const msg, const uint16_t len)
     return w;
 }
 
-int PackageMessageToBatt(MsgBase& msg, uint8_t* const dest)
+static int PackageMessageToBatt(MsgBase& msg, uint8_t* const dest)
 {
     uint8_t* wrDest = dest;
 
@@ -495,7 +555,7 @@ int PackageMessageToBatt(MsgBase& msg, uint8_t* const dest)
 static uint8_t _btlSrc = 1;
 static uint8_t _btlDst = 2;
 
-int PackageMessageToBtl(MsgBase& msg, uint8_t* const dest)
+static int PackageMessageToBtl(MsgBase& msg, uint8_t* const dest)
 {
     uint8_t  nextCh;
     uint8_t* wrDest   = dest;
@@ -534,7 +594,7 @@ int PackageMessageToBtl(MsgBase& msg, uint8_t* const dest)
 
 #endif
 
-uint16_t DecodeMessage(uint8_t* const msg, const uint16_t len)
+static uint16_t DecodeMessage(uint8_t* const msg, const uint16_t len)
 {
     if ((len > SZ_MSG_MAX) || (len < SZ_MSG_MIN))
     {
@@ -578,7 +638,7 @@ uint16_t DecodeMessage(uint8_t* const msg, const uint16_t len)
     return len;
 }
 
-void ParseMessage(uint8_t* const msg, const uint16_t len)
+static void ParseMessage(uint8_t* const msg, const uint16_t len)
 {
     const uint16_t payloadSize = len - SZ_MSG_MIN;
 
@@ -591,11 +651,11 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
 
     switch (msgHdr->msgType)
     {
-    case RespType(ReqType00):
+    case RespType(ReqTypes::ReqType00):
         // seems to be some kind of keepalive without actual payload
         break;
 
-    case RespType(ReqType02_GetSetAddress):
+    case RespType(ReqTypes::ReqType02_GetSetAddress):
         if (payloadSize == sizeof(_msgGetSetAddress.payload.id))
         {
             // battery ID received - copy to 0x02 message
@@ -614,7 +674,7 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
         }
         break;
 
-    case RespType(ReqType20):
+    case RespType(ReqTypes::ReqType20):
         // 2 byte value
         // 2 byte value
         // 2 byte value
@@ -625,13 +685,13 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
         // 4 byte value
         break;
 
-    case RespType(ReqType22):
+    case RespType(ReqTypes::ReqType22):
         break;
 
-    case RespType(ReqType24):
+    case RespType(ReqTypes::ReqType24):
         break;
 
-    case RespType(ReqType40):
+    case RespType(ReqTypes::ReqType40):
         // 8 single bytes handled in a loop
         // 1 byte value
         // 1 byte value
@@ -640,7 +700,7 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
         // 1 optional byte
         break;
 
-    case RespType(ReqType42_GetSmartInfo):
+    case RespType(ReqTypes::ReqType42_GetSmartInfo):
         // may include other data - could be fault history
         if (payloadSize >= sizeof(PayloadSmartConfig))
         {
@@ -659,6 +719,21 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
                 dischargeTimeout_h);
 
             _msgSmartConfig.payload = *smartCfg;
+
+            if (ConfigState::ConfigWriting == _configState)
+            {
+                if ((_autostoreTime_h == 0) || (_autostoreTime_h == dischargeTimeout_h))
+                {
+                    _autostoreTime_h = dischargeTimeout_h;
+
+                    SetLed(true);
+                    SetConfigState(ConfigState::Idle);
+                }
+                else
+                {
+                    SetConfigState(ConfigState::BlinkingPending);
+                }
+            }
         }
         else
         {
@@ -666,7 +741,7 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
         }
         break;
 
-    case RespType(ReqType44_GetVoltage):
+    case RespType(ReqTypes::ReqType44_GetVoltage):
         if ((len - SZ_MSG_MIN) >= 11)
         {
             uint8_t items = ((len - SZ_MSG_MIN) - 9) / 2;
@@ -688,14 +763,14 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
         }
         break;
 
-    case RespType(ReqType46_SetSmartConfig):
+    case RespType(ReqTypes::ReqType46_SetSmartConfig):
         // no payload - just acknowledges the written configuration
         break;
 
-    case RespType(ReqType4A):
+    case RespType(ReqTypes::ReqType4A):
         break;
 
-    case RespType(ReqType84):
+    case RespType(ReqTypes::ReqType84):
         // 2 byte value
         // byte value
         // byte value
@@ -709,7 +784,7 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
         // optional byte
         break;
 
-    case RespType(ReqType88):
+    case RespType(ReqTypes::ReqType88):
         // byte value (checked for >= 240)
         // 2 byte value
         // 2 byte value
@@ -726,7 +801,7 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
         // byte value
         break;
 
-    case RespType(ReqTypeFC_Reboot):
+    case RespType(ReqTypes::ReqTypeFC_Reboot):
         // no payload
         break;
 
@@ -736,24 +811,45 @@ void ParseMessage(uint8_t* const msg, const uint16_t len)
     }
 }
 
-void Restart()
+static void Restart()
 {
+    if (_configState != ConfigState::Idle)
+    {
+        if (_configState < ConfigState::BlinkingDone)
+        {
+            // only restart when we are not currently blinking out the auto store config
+            return;
+        }
+    }
+
+    printf("Restart\n");
+
+    SetLed(false);
+
     HAL_UART_Abort(&huart1);
 
     LL_GPIO_SetPinMode(ONEWIRE_GPIO_Port, ONEWIRE_Pin, LL_GPIO_MODE_INPUT);
 
-    _state                            = Idle;
+    _state                            = State::Idle;
     _numRx                            = 0xFFFFu;
     _battAddr                         = 0;
     _msgGetSetAddress.payload.address = 0;
 
     memset(_msgGetSetAddress.payload.id, 0, sizeof(_msgGetSetAddress.payload.id));
 
+    _msgSmartConfig.payload.Invalidate();
+
     HAL_Delay(500);
 
     LL_GPIO_SetPinMode(ONEWIRE_GPIO_Port, ONEWIRE_Pin, LL_GPIO_MODE_ALTERNATE);
 
     HAL_Delay(100);
+
+    _lastRxTime = HAL_GetTick();
+
+    // get the current value from the battery again
+    _autostoreTime_h = 0;
+    SetConfigState(ConfigState::ConfigWriting, _lastRxTime);
 }
 
 void battery_init()
@@ -765,51 +861,133 @@ void battery_init()
 
 void battery_main()
 {
-    const uint32_t now = HAL_GetTick();
+    const uint32_t now         = HAL_GetTick();
+    const uint32_t lastRelease = _lastRelease;
 
-    int inputCh = SEGGER_RTT_GetKey();
-
-    if (inputCh >= 0)
+    if ((_lastReleaseHandled != lastRelease) && ((now - lastRelease) > BUTTON_DEBOUNCE_MS))
     {
-        switch (inputCh)
+        // The button was pressed
+
+        if ((_autostoreTime_h != 0) && (lastRelease - _lastReleaseHandled) < BUTTON_TIMEOUT_MS)
         {
-        case 'A':
-            _updateSmartConfig = true;
-            break;
-        case 'R':
-            Restart();
-            break;
+            // Only increment when we already received an autostore time from the battery
+            // and the button was pressed again before the timeout the autostore time is incremented
+
+            _autostoreTime_h += 24;
+            _autostoreTime_h = ROUND_UP(_autostoreTime_h, 24);
+
+            if (_autostoreTime_h > PayloadSmartConfig::MAX_DISCHARGE_TIMEOUT)
+            {
+                _autostoreTime_h = 24;
+            }
+        }
+
+        _lastReleaseHandled = lastRelease;
+
+        SetLed(false);
+
+        if (_autostoreTime_h != 0)
+        {
+            SetConfigState(ConfigState::BlinkingPending, now);
+        }
+        else
+        {
+            // try to read the current setting again
+            SetConfigState(ConfigState::ConfigWriting, now);
         }
     }
 
-    if (now - _lastRxTime > RX_TIMEOUT)
+    switch (_configState)
     {
-        _lastRxTime = now;
+    case ConfigState::BlinkingPending:
+        if ((now - _configTicks) > (BUTTON_TIMEOUT_MS + 10))
+        {
+            _blinkedTimes = 0;
+            SetLed(true);
+            SetConfigState(ConfigState::BlinkingOn, now);
+        }
+        break;
+
+    case ConfigState::BlinkingOn:
+        if ((now - _configTicks) > BLINK_SPEED_MS)
+        {
+            SetLed(false);
+            _blinkedTimes++;
+            SetConfigState(ConfigState::BlinkingOff, now);
+        }
+        break;
+
+    case ConfigState::BlinkingOff:
+        if (_blinkedTimes >= (ROUND_UP(_autostoreTime_h, 24) / 24))
+        {
+            SetLed(false);
+            _blinkedTimes = 0;
+            SetConfigState(ConfigState::BlinkingDone, now);
+        }
+        else if ((now - _configTicks) > BLINK_SPEED_MS)
+        {
+            SetLed(true);
+            SetConfigState(ConfigState::BlinkingOn, now);
+        }
+        break;
+
+    case ConfigState::BlinkingDone:
+        if ((now - _configTicks) > COMMIT_CONFIG_AFTER_MS)
+        {
+            SetConfigState(ConfigState::ConfigPending, now);
+        }
+        break;
+
+    case ConfigState::Idle:
+    case ConfigState::ConfigPending:
+    case ConfigState::ConfigWriting:
+        break;
+    }
+
+    if ((now - _lastRxTime) > RX_TIMEOUT)
+    {
         Restart();
     }
 
-    if ((Idle == _state) && (static_cast<int32_t>(now - _lastTxTime) > TX_INTERVAL))
+    if ((State::Idle == _state) && (static_cast<int32_t>(now - _lastTxTime) > TX_INTERVAL))
     {
         _lastTxTime = now;
 
-        MsgBase* msgToSend;
+        MsgBase* msgToSend = nullptr;
 
         if (0 == _battAddr)
         {
             msgToSend = &_msgGetSetAddress;
         }
         else if (
-            _updateSmartConfig
+            (ConfigState::ConfigPending == _configState)
             // smart config already received from battery?
-            && _msgSmartConfig.payload.IsValid()
-            // is it a different value then the one we want to set
-            && (_msgSmartConfig.payload.GetDischargeTimeout() != (7 * 24)))
+            && _msgSmartConfig.payload.IsValid())
         {
-            _updateSmartConfig = false;
-            _msgSmartConfig.payload.SetDischargeTimeout(7 * 24);
-            msgToSend = &_msgSmartConfig;
+            // is it zero or the same value we want to set
+            if ((0 == _autostoreTime_h) || (_msgSmartConfig.payload.GetDischargeTimeout() == _autostoreTime_h))
+            {
+                // nothing to do - we are done when smart config is next read successfully
+                printf("Skipping setting autostore timeout to %u h\n", _autostoreTime_h);
+            }
+            else
+            {
+                printf("Setting autostore timeout to %u h\n", _autostoreTime_h);
+
+                _msgSmartConfig.payload.SetDischargeTimeout(_autostoreTime_h);
+
+                // set the value again here since it might have been changed by the setter if it was out of range for
+                // some ominous reason
+                _autostoreTime_h = _msgSmartConfig.payload.GetDischargeTimeout();
+
+                msgToSend = &_msgSmartConfig;
+            }
+
+            // set to ConfigWriting in any case since we check that on the next config read
+            SetConfigState(ConfigState::ConfigWriting, now);
         }
-        else
+
+        if (nullptr == msgToSend)
         {
             msgToSend = _cyclicMessages[_currentMessage];
 
@@ -855,7 +1033,7 @@ void battery_main()
         HAL_Delay(2);
         HAL_UART_Abort(&huart1);
 
-        _state = Receiving;
+        _state = State::Receiving;
         _numRx = 0xFFFFu;
         HAL_UART_Receive_IT(&huart1, _rxBuf, sizeof(_rxBuf));
     }
@@ -863,7 +1041,7 @@ void battery_main()
     {
         HAL_UART_Abort(&huart1);
 
-        _state = Idle;
+        _state = State::Idle;
 
         if (_numRx > sizeof(_rxBuf))
         {

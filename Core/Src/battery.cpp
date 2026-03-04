@@ -289,17 +289,17 @@ __PACKED_STRUCT PayloadSmartConfig
 
     void SetDischargeTimeout(uint8_t timeout_h)
     {
-        if (dischargeTimeout_h == DISCHARGE_TIMEOUT_DISABLED)
+        if (timeout_h == DISCHARGE_TIMEOUT_DISABLED)
         {
             // discharge timeout disabled
         }
-        else if (dischargeTimeout_h < MIN_DISCHARGE_TIMEOUT)
+        else if (timeout_h < MIN_DISCHARGE_TIMEOUT)
         {
-            dischargeTimeout_h = MIN_DISCHARGE_TIMEOUT;
+            timeout_h = MIN_DISCHARGE_TIMEOUT;
         }
-        else if (dischargeTimeout_h > MAX_DISCHARGE_TIMEOUT)
+        else if (timeout_h > MAX_DISCHARGE_TIMEOUT)
         {
-            dischargeTimeout_h = MAX_DISCHARGE_TIMEOUT;
+            timeout_h = MAX_DISCHARGE_TIMEOUT;
         }
 
         dischargeTimeout_h = timeout_h;
@@ -356,7 +356,7 @@ private:
 
 #define RX_TIMEOUT 3500
 
-#define BUTTON_DEBOUNCE_MS 100
+#define BUTTON_DEBOUNCE_MS 50
 
 // Only if you press the button inside this timeframe the counter is incremented. Otherwise (on the first press) the
 // current counter is only displayed and not modified (but it is still applied to the battery if necessary)
@@ -429,32 +429,48 @@ static uint8_t _blinkedTimes    = 0;
 static ConfigState _configState = ConfigState::ConfigWriting;
 static uint32_t    _configTicks = 0;
 
-void HAL_GPIO_EXTI_Rising_Callback(uint16_t GPIO_Pin)
+extern "C"
 {
-    if (BUTTON_1_Pin == GPIO_Pin)
+    void HAL_GPIO_EXTI_Rising_Callback(uint16_t GPIO_Pin)
     {
-        _lastRelease = HAL_GetTick();
-    }
-}
-
-void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart)
-{
-    if (huart->ErrorCode & HAL_UART_ERROR_RTO)
-    {
-        if (State::Receiving == _state)
+        if (BUTTON_1_Pin == GPIO_Pin)
         {
-            if (huart->RxXferCount < sizeof(_rxBuf))
+            _lastRelease = HAL_GetTick();
+        }
+    }
+
+    void HAL_GPIO_EXTI_Falling_Callback(uint16_t GPIO_Pin)
+    {
+        if (BUTTON_1_Pin == GPIO_Pin)
+        {
+            // invalidate last release
+            _lastRelease = _lastReleaseHandled;
+        }
+    }
+
+    void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart)
+    {
+        if (&huart1 == huart)
+        {
+            if (huart->ErrorCode & HAL_UART_ERROR_RTO)
             {
-                _numRx = sizeof(_rxBuf) - huart->RxXferCount;
-            }
-            else
-            {
-                // set error
-                _numRx = 0xFFFEu;
+                if (State::Receiving == _state)
+                {
+                    if (huart->RxXferCount < sizeof(_rxBuf))
+                    {
+                        _numRx = sizeof(_rxBuf) - huart->RxXferCount;
+                    }
+                    else
+                    {
+                        // set error
+                        _numRx = 0xFFFEu;
+                    }
+                }
             }
         }
     }
-}
+
+} // extern "C"
 
 static void SetLed(const bool on)
 {
@@ -463,11 +479,11 @@ static void SetLed(const bool on)
 
 static void SetConfigState(const ConfigState configState, const uint32_t now = HAL_GetTick())
 {
+    _configTicks = now;
+
     if (_configState != configState)
     {
-        _configTicks = now;
-
-        printf("_configState = %u\n", configState);
+        printf("_configState = %u\n", static_cast<unsigned>(configState));
         _configState = configState;
     }
 }
@@ -751,7 +767,7 @@ static void ParseMessage(uint8_t* const msg, const uint16_t len)
                 uint16_t voltage;
 
                 voltage = msg[SZ_MSG_HDR + 2 + ii * 2];
-                voltage = msg[SZ_MSG_HDR + 2 + ii * 2 + 1] << 8;
+                voltage |= msg[SZ_MSG_HDR + 2 + ii * 2 + 1] << 8u;
 
                 printf("V%u=%u mV ", ii, voltage);
             }
